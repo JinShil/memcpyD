@@ -33,8 +33,8 @@ void memcpyDRepMovsb(T)(ref T dst, const ref T src)
     // pragma(inline, true) // cannot inline a function with ASM in DMD
     asm pure nothrow @nogc
     {
-        mov RSI, dst;
-        mov RDI, src;
+        mov RSI, src;
+        mov RDI, dst;
         cld;
         mov RCX, T.sizeof;
         rep;
@@ -112,7 +112,7 @@ void memcpyD(T)(ref T dst, const ref T src)
         version(D_AVX)
         {
             import core.simd: void32;
-            *(cast(void32*)(&src)) = *(cast(const void32*)(&dst));
+            *(cast(void32*)(&dst)) = *(cast(const void32*)(&src));
         }
         else
         {
@@ -178,6 +178,22 @@ void memcpyD(T)(ref T dst, const ref T src)
     }
 }
 
+unittest
+{
+    // Exercise the AVX block and the large-copy fallback with distinct buffers.
+    static foreach (size; [32, 2048])
+    {{
+        align(32) S!size src, dst;
+        src.x[] = 0xA5;
+        dst.x[] = 0x5A;
+        const original = src;
+
+        memcpyD(dst, src);
+        assert(src == original);
+        assert(dst == original);
+    }}
+}
+
 // The following 2 functions are an attempt to prevent the compiler
 // from removing code when compiling with optimizations.  See
 // https://stackoverflow.com/questions/40122141/preventing-compiler-optimizations-while-benchmarking
@@ -209,6 +225,10 @@ void clobber()
 
 Duration benchmark(T, alias f)(ref T dst, ref T src, ulong* bytesCopied)
 {
+    import std.exception : enforce;
+
+    // A backwards copy also leaves the two buffers equal.
+    const original = src;
     enum iterations = 2^^20 / T.sizeof;
     Duration result;
 
@@ -228,7 +248,23 @@ Duration benchmark(T, alias f)(ref T dst, ref T src, ulong* bytesCopied)
         *bytesCopied += (iterations * T.sizeof);
     }
 
+    enforce(memcmp(&src, &original, T.sizeof) == 0, __traits(identifier, f) ~ " modified the source");
+    enforce(memcmp(&dst, &original, T.sizeof) == 0, __traits(identifier, f) ~ " copied incorrect data");
     return result;
+}
+
+unittest
+{
+    import std.exception : assertThrown;
+
+    static void copyBackwards(ref int dst, ref int src)
+    {
+        src = dst;
+    }
+
+    int dst = 1, src = 2;
+    ulong bytes;
+    assertThrown(benchmark!(int, copyBackwards)(dst, src, &bytes));
 }
 
 void init(T)(ref T v)
@@ -252,16 +288,6 @@ void init(T)(ref T v)
         {
             m[i] = uniform!byte;
         }
-    }
-}
-
-void verify(T)(const ref T a, const ref T b)
-{
-    auto aa = (cast(ubyte*)(&a))[0..T.sizeof];
-    auto bb = (cast(ubyte*)(&b))[0..T.sizeof];
-    for(int i = 0; i < T.sizeof; i++)
-    {
-        assert(aa[i] == bb[i]);
     }
 }
 
@@ -300,12 +326,10 @@ void test(T)()
             init(*d);
             init(*s);
             immutable d1 = benchmark!(T, memcpyC)(*d, *s, &bytesCopied1);
-            verify(*d, *s);
 
             init(*d);
             init(*s);
             immutable d2 = benchmark!(T, memcpyD)(*d, *s, &bytesCopied2);
-            verify(*d, *s);
 
             auto secs1 = (cast(double)(d1.total!"nsecs")) / 1_000_000_000.0;
             auto secs2 = (cast(double)(d2.total!"nsecs")) / 1_000_000_000.0;
