@@ -25,6 +25,12 @@ It is not a goal of this endeavor to implement a faster `memcpy` in D, but rathe
 
 memcpyD, so far, is able to meet or beat memcpyC's performance in most tests.
 
+### Debian GNU/Linux (forky/sid), AMD Ryzen 9 7900X
+
+Compiled with DMD 2.114.0 using `dmd -O -inline memcpyd.d` and run with `./memcpyd average`. The C baseline uses glibc 2.43.
+
+![Copy throughput for memcpyC and memcpyD across buffer sizes on the Ryzen 9 7900X](images/linux-ryzen-9-7900x.png)
+
 ### Windows 10, Intel Core i5 6300U (Microsoft Surface Book)
 Compiled with `dmd -m64 -O -inline memcpyd.d`.
 ![](https://raw.githubusercontent.com/JinShil/memcpyD/master/images/surfacebook.png)
