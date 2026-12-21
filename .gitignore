@@ -14,6 +14,9 @@
 # Executables
 *.exe
 
+# Local builds and benchmark results from test-all.d
+/benchmarks/local/
+
 # DUB
 .dub
 docs.json
