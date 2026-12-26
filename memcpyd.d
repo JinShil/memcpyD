@@ -135,10 +135,6 @@ private void copyBlock(size_t width)(ubyte* dst, const(ubyte)* src)
 // only when both conditions hold so the helper and its callers agree.
 version (D_AVX) version (D_InlineAsm_X86_64) version = useAVX;
 
-// DMD's native target does not expose AVX-512F as a version identifier.
-// The CPU and OS check below must pass before executing the encoded moves.
-version (DigitalMars) version (useAVX) version = probeAVX512;
-
 /// Copies a struct using the implementation selected for the target,
 /// `T.sizeof` and `T.alignof`. The inline AVX paths also check the actual
 /// addresses because a packed field can have weaker alignment than its type.
@@ -159,13 +155,13 @@ private void copyStruct(T)(ref T dst, const ref T src)
         // with just three 32-byte transfers, even on misaligned addresses.
         enum useAVXHelper = T.sizeof >= 81;
 
-        // Above int.max, tail offsets can exceed the signed 32-bit range
-        // used by copyAVX. REP MOVSB takes the length in a 64-bit register.
-        static if (T.sizeof > int.max)
-            memcpyDRepMovsb(dst, src);
-        // DMD still inlines two or three aligned 32-byte transfers. Keep
-        // that advantage at 96 bytes even though it exceeds the cutoff.
-        else static if (T.sizeof == 64 || T.sizeof == 96)
+        // At large sizes full streaming leads for cold copies and the
+        // cached loop loses its advantage on repeated copies.
+        static if (T.sizeof >= streamingThreshold)
+            copyStreaming!(T.sizeof)(&dst, &src);
+        // DMD inlines the aligned vector assignments. The gain on repeated
+        // copies falls off beyond ten vectors on the Ryzen 9 7900X.
+        else static if (T.sizeof >= 64 && T.sizeof <= 320 && T.sizeof % 32 == 0)
         {
             import core.simd : void32;
             // The low five bits of the OR are zero only when both addresses
@@ -173,13 +169,11 @@ private void copyStruct(T)(ref T dst, const ref T src)
             // can violate its type's declared alignment.
             if (((cast(size_t)&dst | cast(size_t)&src) & 31) == 0)
             {
-                // Unroll the two or three full vectors. Each 32-byte step
-                // preserves the alignment checked above.
+                // Each 32-byte step preserves the alignment checked above.
                 static foreach (i; 0 .. T.sizeof / 32)
                     (cast(void32*)&dst)[i] = (cast(const(void32)*)&src)[i];
             }
-            // Misaligned 96-byte copies need three unaligned AVX moves.
-            // At 64 bytes the four 16-byte moves still inline.
+            // At 64 bytes four unaligned 16-byte moves still inline.
             else static if (useAVXHelper)
                 copyAVX!(T.sizeof, 0)(&dst, &src);
             else
@@ -187,25 +181,30 @@ private void copyStruct(T)(ref T dst, const ref T src)
         }
         else static if (useAVXHelper)
         {
-            version (probeAVX512)
-            {
-                static if (T.sizeof >= streamingThreshold)
-                {
-                    if (hasAVX512F())
-                    {
-                        copyAVX512!(T.sizeof)(&dst, &src);
-                        return;
-                    }
-                }
-            }
-
-            // Skip alignment work below 1 KiB or when T already promises
+            // Skip alignment work below 512 B or when T already promises
             // 32-byte alignment. Otherwise reserve 16 bytes for a 16-byte
             // aligned type and 32 for any weaker alignment. All three paths
             // use unaligned moves so they also work for packed fields.
-            enum prefix = T.sizeof < 1024 || T.alignof >= 32 ? 0 :
+            enum prefix = T.sizeof < 512 || T.alignof >= 32 ? 0 :
                           T.alignof >= 16 ? 16 : 32;
-            copyAVX!(T.sizeof, prefix)(&dst, &src);
+            static if (T.sizeof < mixedStart)
+                copyAVX!(T.sizeof, prefix)(&dst, &src);
+            else static if (T.sizeof < prefetchOnlyStart)
+            {
+                // Fixed splits measured with both repeated copies and a
+                // subsequent read. Each split preserves the type alignment
+                // used to choose the cached loop's alignment step.
+                enum MiB = 1 << 20;
+                enum streamed = T.sizeof < 17 * MiB + MiB / 2 ? 2 * MiB :
+                                T.sizeof < 18 * MiB + MiB / 2 ? 4 * MiB : 8 * MiB;
+                copyStreaming!streamed(&dst, &src);
+                copyAVX!(T.sizeof - streamed, prefix, 8192)(
+                    cast(ubyte*)&dst + streamed, cast(const(ubyte)*)&src + streamed);
+            }
+            else
+                // At these sizes prefetching only the source with NTA
+                // and caching the entire destination won with reuse.
+                copyAVX!(T.sizeof, prefix, 2048)(&dst, &src);
         }
         else
             copyUnaligned(dst, src);
@@ -244,16 +243,7 @@ private void copyUnaligned(T)(ref T dst, const ref T src)
     static foreach (i; 0 .. end / width)
         copyBlock!width(d + i * width, s + i * width);
 
-    // For 57–60 bytes on the Ryzen 9 7900X, two scalar moves beat a
-    // fourth 16-byte transfer overlapping the previous one.
-    enum fullBytes = end - end % width;
-    enum extra = width == 16 && end >= 57 && end <= 60 ? 8 : 0;
-    // When the three vectors leave 9–12 bytes, this extra eight-byte
-    // transfer reduces the final tail to 1–4 bytes.
-    static if (extra)
-        copyBlock!extra(d + fullBytes, s + fullBytes);
-
-    enum remaining = end - fullBytes - extra;
+    enum remaining = end % width;
     // A zero remainder means the copy is complete. tailWidth also needs
     // a nonzero input because zero has no highest set bit.
     static if (remaining)
@@ -296,16 +286,18 @@ version (useAVX)
     ///
     /// DMD's unaligned SIMD intrinsics handle only 16 bytes. The assembly
     /// uses `vmovdqu` for 32-byte transfers at any alignment. Copies through
-    /// 256 bytes are unrolled. Larger copies use a 128-byte loop.
+    /// 256 bytes are unrolled. Larger copies use a 256-byte loop.
     ///
     /// Params:
     ///     n = Compile-time byte count from 32 through `int.max`, inclusive.
     ///     prefix = Bytes copied before shifting the loop pointers. Use 0
     ///         to skip the shift, 16 for a possible 16-byte shift or 32
     ///         for a shift of up to 31 bytes.
+    ///     readAhead = Source prefetch distance in bytes, or zero to disable.
     ///     dst = Start of a writable range of at least `n` bytes.
     ///     src = Start of a readable range of at least `n` bytes.
-    private extern(C) void copyAVX(size_t n, size_t prefix)(void* dst, const(void)* src) pure nothrow @nogc
+    private extern(C) void copyAVX(size_t n, size_t prefix, size_t readAhead = 0)
+        (void* dst, const(void)* src) pure nothrow @nogc
     {
         // The object must hold a full 32-byte transfer, and the offsets
         // used to address its tail must fit in signed 32-bit displacements.
@@ -326,10 +318,10 @@ version (useAVX)
             asm pure nothrow @nogc { mov RAX, RSI; mov RDX, RDI; }
 
         // Unroll copies through 256 bytes. For larger copies, reserve the
-        // maximum pointer shift so the 128-byte loop count stays constant
+        // maximum pointer shift so the 256-byte loop count stays constant
         // regardless of the destination address.
-        enum batches = n <= 256 ? 0 : (n - prefix) / 128;
-        enum bulk = batches * 128;
+        enum batches = n <= 256 ? 0 : (n - prefix) / 256;
+        enum bulk = batches * 256;
 
         // A nonzero prefix lets the loop start past byte zero. Copy the
         // leading bytes first so advancing both pointers leaves no gap.
@@ -372,10 +364,28 @@ version (useAVX)
         // after the first copy, so a zero starting count would wrap around.
         static if (batches)
         {
+            asm pure nothrow @nogc { mov RCX, batches; }
+          next:
+            static if (readAhead)
+            {
+                // Give the destination priority in cache by fetching the
+                // source with PREFETCHNTA. Stop before the last full batch
+                // so even an unaligned source stays within the object.
+                static assert(readAhead % 256 == 0);
+                enum ahead = readAhead / 256;
+                asm pure nothrow @nogc
+                {
+                    cmp RCX, ahead;
+                    jbe transfer;
+                    prefetchnta [R10 + readAhead];
+                    prefetchnta [R10 + readAhead + 64];
+                    prefetchnta [R10 + readAhead + 128];
+                    prefetchnta [R10 + readAhead + 192];
+                }
+            }
             asm pure nothrow @nogc
             {
-                mov RCX, batches;
-              next:
+              transfer:
                 vmovdqu YMM0, [R10];
                 vmovdqu YMM1, [R10 + 32];
                 vmovdqu YMM2, [R10 + 64];
@@ -384,10 +394,17 @@ version (useAVX)
                 vmovdqu [R11 + 32], YMM1;
                 vmovdqu [R11 + 64], YMM2;
                 vmovdqu [R11 + 96], YMM3;
-                add R10, 128;
-                add R11, 128;
-                // Each pass consumes four 32-byte transfers. Repeat until
-                // all complete 128-byte batches have been copied.
+                // Reuse the same four volatile registers for the second half.
+                vmovdqu YMM0, [R10 + 128];
+                vmovdqu YMM1, [R10 + 160];
+                vmovdqu YMM2, [R10 + 192];
+                vmovdqu YMM3, [R10 + 224];
+                vmovdqu [R11 + 128], YMM0;
+                vmovdqu [R11 + 160], YMM1;
+                vmovdqu [R11 + 192], YMM2;
+                vmovdqu [R11 + 224], YMM3;
+                add R10, 256;
+                add R11, 256;
                 dec RCX;
                 jnz next;
             }
@@ -429,63 +446,28 @@ version (useAVX)
         }}
         asm pure nothrow @nogc { vzeroupper; ret; }
     }
-}
 
-version (probeAVX512)
-{
-    // Streaming stores help once the buffers no longer fit in cache.
-    // Repeated copies on the Ryzen 9 7900X were slower at 16 MiB, tied
-    // near 18 MiB and consistently faster by 24 MiB.
-    private enum streamingThreshold = 24 * 1024 * 1024;
+    // Throughput crossovers on the Ryzen 9 7900X. Source plus destination
+    // approach the 32 MiB shared L3 at about 16 MiB per object. The best
+    // store choice also depends on when the destination will be read.
+    private enum mixedStart = 16 * 1024 * 1024 + 128 * 1024;
+    private enum prefetchOnlyStart = 21 * 1024 * 1024;
+    private enum streamingThreshold = 30 * 1024 * 1024;
 
-    // Only large copies pay for this probe. Keeping it local avoids mutable
-    // dispatch state and startup code, including in -betterC builds.
-    private bool hasAVX512F()() pure nothrow @nogc
+    /// Copy whole cache lines with non-temporal AVX stores. R8 and RCX
+    /// count remaining bytes and batches, so even a copy of 2 GiB or more
+    /// needs only small instruction displacements.
+    private void copyStreaming(size_t n)(void* dst, const(void)* src) pure nothrow @nogc
     {
-        uint maxLeaf, features, xcr0, extended;
-        asm pure nothrow @nogc
-        {
-            xor EAX, EAX;
-            cpuid;
-            mov maxLeaf, EAX;
-            mov EAX, 1;
-            cpuid;
-            mov features, ECX;
-        }
-        // XGETBV is legal only when the OS has enabled XSAVE.
-        enum avxAndOSXSAVE = (1u << 28) | (1u << 27);
-        if (maxLeaf < 7 || (features & avxAndOSXSAVE) != avxAndOSXSAVE)
-            return false;
-
-        asm pure nothrow @nogc
-        {
-            xor ECX, ECX;
-            xgetbv;
-            mov xcr0, EAX;
-            mov EAX, 7;
-            xor ECX, ECX;
-            cpuid;
-            mov extended, EBX;
-        }
-        // XCR0 bits 1, 2, 5, 6 and 7 enable XMM, YMM, opmask and ZMM state.
-        enum zmmState = 0xE6;
-        enum avx512f = 1u << 16;
-        return (xcr0 & zmmState) == zmmState && (extended & avx512f) != 0;
-    }
-
-    /// Stream complete 64-byte cache lines between non-overlapping objects.
-    /// The caller must check AVX-512F and OS support for ZMM registers.
-    private void copyAVX512(size_t n)(void* dst, const(void)* src) pure nothrow @nogc
-    {
-        // At least one 256-byte batch must remain after aligning dst.
-        static assert(n >= 63 + 256);
+        static assert(n >= 63 + 128);
         asm pure nothrow @nogc
         {
             mov RSI, src;
             mov RDI, dst;
             mov R8, n;
-            // VMOVNTDQ requires 64-byte alignment. Copy exactly the bytes
-            // before that boundary, even for a field in a packed struct.
+
+            // Use the actual destination, including for packed fields.
+            // Leave the first partial line out of the streaming loop.
             mov RCX, RDI;
             neg RCX;
             and RCX, 63;
@@ -494,31 +476,68 @@ version (probeAVX512)
             rep;
             movsb;
 
-            // DMD's assembler lacks ZMM mnemonics. The EVEX displacements
-            // below count 64-byte vectors. Only ZMM16 through ZMM19 are used.
+            // Save the tail addresses before choosing a traversal direction.
             mov RCX, R8;
-            shr RCX, 8;
+            and RCX, -128;
+            lea R10, [RSI + RCX];
+            lea R11, [RDI + RCX];
+
+            // On the 7900X, forward streaming stalls when the low 21 bits
+            // of a store address nearly match an upcoming load. Walk the
+            // same disjoint 128-byte batches backwards for that spacing.
+            mov R9, 128;
+            mov RDX, RDI;
+            sub RDX, RSI;
+            mov EAX, EDX;
+            and EAX, 0x1FFFFF;
+            cmp EAX, 4096;
+            jae forward;
+            lea RSI, [R10 - 128];
+            lea RDI, [R11 - 128];
+            neg R9;
+          forward:
+            shr RCX, 7;
+
+            // Stop prefetching with 32 batches (4 KiB) left so both
+            // reads stay inside the source in either direction. Near
+            // multiples of 32 MiB of separation, skip it altogether.
+            mov RAX, R9;
+            shl RAX, 5;
+            add EDX, 16384;
+            and EDX, 0x1FFFFFF;
+            cmp EDX, 32768;
+            mov EDX, 32;
+            cmovb RDX, RCX;
+
           next:
-            db 0x62, 0xE1, 0xFE, 0x48, 0x6F, 0x06;       // vmovdqu64 zmm16, [rsi]
-            db 0x62, 0xE1, 0xFE, 0x48, 0x6F, 0x4E, 0x01; // vmovdqu64 zmm17, [rsi + 64]
-            db 0x62, 0xE1, 0xFE, 0x48, 0x6F, 0x56, 0x02; // vmovdqu64 zmm18, [rsi + 128]
-            db 0x62, 0xE1, 0xFE, 0x48, 0x6F, 0x5E, 0x03; // vmovdqu64 zmm19, [rsi + 192]
-            db 0x62, 0xE1, 0x7D, 0x48, 0xE7, 0x07;       // vmovntdq [rdi], zmm16
-            db 0x62, 0xE1, 0x7D, 0x48, 0xE7, 0x4F, 0x01; // vmovntdq [rdi + 64], zmm17
-            db 0x62, 0xE1, 0x7D, 0x48, 0xE7, 0x57, 0x02; // vmovntdq [rdi + 128], zmm18
-            db 0x62, 0xE1, 0x7D, 0x48, 0xE7, 0x5F, 0x03; // vmovntdq [rdi + 192], zmm19
-            add RSI, 256;
-            add RDI, 256;
+            cmp RCX, RDX;
+            jbe transfer;
+            prefetcht0 [RSI + RAX];
+            prefetcht0 [RSI + RAX + 64];
+          transfer:
+            vmovdqu YMM0, [RSI];
+            vmovdqu YMM1, [RSI + 32];
+            vmovdqu YMM2, [RSI + 64];
+            vmovdqu YMM3, [RSI + 96];
+            vmovntdq [RDI], YMM0;
+            vmovntdq [RDI + 32], YMM1;
+            vmovntdq [RDI + 64], YMM2;
+            vmovntdq [RDI + 96], YMM3;
+            add RSI, R9;
+            add RDI, R9;
             dec RCX;
             jnz next;
 
-            // Finish the remaining 0–255 bytes and order the streaming
-            // stores before any subsequent stores by the caller.
+            // The saved tail follows the bulk even for a backwards loop.
+            // Order the non-temporal stores before later caller stores.
+            mov RSI, R10;
+            mov RDI, R11;
             mov RCX, R8;
-            and RCX, 255;
+            and RCX, 127;
             rep;
             movsb;
             sfence;
+            vzeroupper;
         }
     }
 }
@@ -581,6 +600,16 @@ private struct TestStruct(size_t size)
     static assert(!__traits(compiles, memcpyD(a, b)));
 }
 
+@system unittest
+{
+    // The compiler can also supply the struct type explicitly for a shallow copy.
+    static struct WithPointer { int* p; }
+    int value = 42;
+    WithPointer dst, src = WithPointer(&value);
+    memcpyD!WithPointer(dst, src);
+    assert(dst.p == &value && src.p == &value);
+}
+
 unittest
 {
     /// Checks the copied bytes, the unchanged source and both destination
@@ -608,7 +637,7 @@ unittest
             expected[d .. d + n] = original[s .. s + n];
 
             static if (streaming)
-                copyAVX512!n(&dst[d], &src[s]);
+                copyStreaming!n(&dst[d], &src[s]);
             else
                 memcpyD(*cast(TestStruct!n*)&dst[d], *cast(const(TestStruct!n)*)&src[s]);
             // A reversed copy or a stray store could corrupt the source
@@ -620,31 +649,62 @@ unittest
         }
     }
 
-    // Exercise both sides of the 81-byte cutoff, both paths at 96 bytes
+    // Exercise both sides of the 81-byte cutoff, the aligned vector path
     // and every AVX tail width through five complete vectors.
     static foreach (n; 1 .. 161)
         check!n();
     // Probe vector and loop boundaries, especially the first looped AVX
-    // copy at 257 bytes and the alignment change at 1 KiB. Include a
+    // copy at 257 bytes and the alignment change at 512 bytes. Include a
     // 64 KiB copy to exercise repeated loop iterations.
     static foreach (n; [255, 256, 257, 258, 260,
-                        264, 265, 272, 273, 287, 288, 383, 384, 385, 511, 512,
+                        264, 265, 272, 273, 287, 288, 319, 320, 321, 383, 384, 385,
+                        511, 512, 513, 543, 544, 545, 767, 768, 769,
                         1023, 1024, 1025, 1026, 1027, 1028, 1032, 1033, 1040, 1041,
                         1055, 1056, 1057, 1151, 1152, 1153, 2048, 2049,
                         4095, 4096, 4097, 65536])
         check!n();
 
-    version (probeAVX512)
+    version (useAVX)
     {
-        if (hasAVX512F())
-        {
-            // Subtracting a 0–63 byte prefix from the first four sizes
-            // covers every possible 0–255 byte tail after one full batch.
-            // The remaining sizes exercise multiple batches.
-            static foreach (n; [319, 383, 447, 511, 512, 513, 4097])
-                check!(n, true)();
-        }
+        // Varying the shift from 0 to 63 at the first two sizes exercises
+        // every 0–127 byte tail, including a single full batch.
+        static foreach (n; [191, 255, 256, 257, 2047, 2048, 2049, 4097])
+            check!(n, true)();
     }
+}
+
+// Force both directions with and without prefetch, including a misaligned
+// destination and an incomplete final batch. Use heap storage for large tests.
+version (useAVX) unittest
+{
+    enum MiB = 1024 * 1024;
+    enum n = streamingThreshold + 17;
+    static assert(n < 32 * MiB - 1, "Keep the test buffers disjoint at the smallest spacing");
+    auto storage = new ubyte[34 * MiB + n + 8192];
+    auto src = storage.ptr + 67;
+    foreach (i; 0 .. n)
+        src[i] = cast(ubyte)(1 + i % 251);
+    const original = src[0 .. n].dup;
+
+    void check(size_t bytes)(ubyte* dst)
+    {
+        alias Block = TestStruct!bytes;
+        dst[-1] = dst[bytes] = 0xA5;
+        dst[0 .. bytes] = 0;
+        memcpyD(*cast(Block*)dst, *cast(const(Block)*)src);
+        assert(src[0 .. n] == original && dst[0 .. bytes] == original[0 .. bytes]);
+        assert(dst[-1] == 0xA5 && dst[bytes] == 0xA5);
+    }
+
+    foreach (gap; [32 * MiB, 34 * MiB])
+    foreach (offset; [-1, 0, 1, 128, 4095, 4096])
+        check!n(src + gap + offset);
+
+    // Check both sides of every change in the store and prefetch policy.
+    static foreach (boundary; [mixedStart, 17 * MiB + MiB / 2, 18 * MiB + MiB / 2,
+                              prefetchOnlyStart, streamingThreshold])
+        static foreach (bytes; [boundary - 1, boundary, boundary + 1])
+            check!bytes(src + 34 * MiB + 1);
 }
 
 @safe unittest
@@ -713,14 +773,15 @@ unittest
     }
 
     // Multiples of 32 keep the same size at both alignments. Test both
-    // declarations for small copies and around the 1 KiB threshold.
-    static foreach (n; [32, 64, 96, 128, 992, 1024, 1056, 1152, 2048])
+    // declarations for small copies and around the 512-byte threshold.
+    static foreach (n; [32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352,
+                        480, 512, 544, 992, 1024, 1056, 1152, 2048])
     {
         check!(16, n)();
         check!(32, n)();
     }
     // Only align(16) preserves these sizes. Include the last inline size
     // before the cutoff (80) and a 16-byte tail in copyAVX (112).
-    static foreach (n; [80, 112, 1008, 1040, 1136, 1168])
+    static foreach (n; [80, 112, 496, 528, 1008, 1040, 1136, 1168])
         check!(16, n)();
 }

@@ -11,7 +11,7 @@ mixin template ColdBenchmark(alias copy, string label = __traits(identifier, cop
     import std.datetime.stopwatch : AutoStart, StopWatch;
     import std.exception : enforce;
     import std.random : randomShuffle;
-    import std.stdio : stdout, writeln;
+    import std.stdio : File, stdout, writeln;
 
     // With 16-byte alignment, a buffer can start halfway between 32-byte boundaries.
     version (BenchmarkAlign16) enum benchmarkAlignment = 16;
@@ -159,6 +159,7 @@ mixin template ColdBenchmark(alias copy, string label = __traits(identifier, cop
 
     /// Print one averaged row per size when enabled, or one row per offset pair otherwise.
     bool average;
+    private File offsetFile;
 
     /// Measure the operation at all 16 source and destination offset pairs.
     void test(T)()
@@ -215,6 +216,10 @@ mixin template ColdBenchmark(alias copy, string label = __traits(identifier, cop
                 randomShuffle(pairs[]);
                 const GBperSec = benchmark!(T, copy)(pairs[], originals);
 
+                // Capture the range and the full-precision average in one pass.
+                if (offsetFile.isOpen)
+                    offsetFile.writeln(T.sizeof, " ", GBperSec);
+
                 // When averaging is requested, sum the rates so each offset
                 // pair has equal weight even if the batch counts differ.
                 if (average)
@@ -228,8 +233,7 @@ mixin template ColdBenchmark(alias copy, string label = __traits(identifier, cop
             }
         }
 
-        // Only average mode defers output until all pairs have contributed.
-        // This gives benchmarks/best.d the single row it expects for each size.
+        // Report one mean per size after all offset pairs have contributed.
         if (average)
         {
             writeln(T.sizeof, " ", totalGBperSec / alignments);
@@ -239,63 +243,39 @@ mixin template ColdBenchmark(alias copy, string label = __traits(identifier, cop
 
     void runBenchmarks(string[] args)
     {
+        import benchmarks.sizes : SizeRange, benchmarkSizes, parseRange;
         import std.conv : to;
+        import std.getopt : getopt;
 
-        average = args.length >= 2;
-        // Allow a single size to be checked without rerunning the entire sweep.
-        enforce(args.length <= 3, "Usage: driver [average [bytes]]");
-        const requested = args.length == 3 ? args[2].to!size_t : 0;
+        string range, offsets;
+        const options = getopt(args, "range", &range, "offsets", &offsets);
+        average = args.length >= 2 && args[1] == "average";
+        enforce(!options.helpWanted && (args.length == 1 ||
+            (average && (args.length == 2 || (args.length == 3 && range is null)))),
+            "Usage: driver [average [bytes]] [--range=FIRST:LAST] [--offsets=file]");
+        auto requested = range is null ? SizeRange.init : parseRange(range);
+        if (args.length == 3)
+            requested.first = requested.last = args[2].to!size_t;
+
+        if (offsets !is null)
+        {
+            offsetFile = File(offsets, "w");
+            offsetFile.writeln("size(bytes) ", label, "(GB/s)");
+        }
+        scope (exit) if (offsetFile.isOpen) offsetFile.close();
+
+        writeln("size(bytes) ", label, "(GB/s)");
+        stdout.flush();
         bool measured;
-        void measure(size_t n)()
+        static foreach (n; benchmarkSizes(benchmarkAlignment))
         {
             static assert(S!n.alignof == benchmarkAlignment && S!n.sizeof == n);
-            if (args.length < 3 || n == requested)
+            if (requested.first <= n && n <= requested.last)
             {
                 test!(S!n);
                 measured = true;
             }
         }
-
-        writeln("size(bytes) ", label, "(GB/s)");
-        stdout.flush();
-
-        // Keep these cases in sync with test-gcc.c. Every length must
-        // match the actual object size, including for the aligned builds.
-        enum MiB = 1UL << 20;
-        enum stream = 24 * MiB;
-        enum rep = 1UL << 31;
-        static if (benchmarkAlignment > 1)
-        {
-            // Explicit type alignment selects different AVX loop prefixes.
-            enum a = benchmarkAlignment;
-            enum sizes = [32, 64, 96, 128, 256, 256 + a, 1024 - a, 1024,
-                          1040, 1056, 1152, 2048, 4096, stream - a, stream, stream + a];
-        }
-        else
-        {
-            // Include every small scalar/vector tail and the aligned fast
-            // paths at 64 and 96 bytes, then sample longer unrolled copies.
-            static foreach (i; 1 .. 129)
-                measure!i();
-            enum sizes = [
-                129, 132, 137, 159, 160, 192, 224, 255, 256,
-                // The first loop, all partial vector widths, and a loop carry.
-                257, 258, 260, 264, 272, 273, 287, 288, 383, 384, 385, 511, 512, 513,
-                // Destination alignment starts at 1 KiB.
-                1023, 1024, 1025, 1055, 1056, 1057, 1151, 1152, 1153,
-                2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288,
-                MiB, 2 * MiB, 4 * MiB, 8 * MiB, 16 * MiB, 18 * MiB, 20 * MiB,
-                // Detect the streaming transition and exercise its 256-byte tail.
-                stream - 1, stream, stream + 1, stream + 63, stream + 255,
-                stream + 256, stream + 257, 28 * MiB, 32 * MiB, 64 * MiB,
-                128 * MiB, 256 * MiB, 512 * MiB, 1024 * MiB,
-                // The signed AVX offset limit and the REP MOVSB fallback.
-                rep - 1, rep, rep + 1
-            ];
-        }
-        static foreach (n; sizes)
-            static if (n % benchmarkAlignment == 0)
-                measure!n();
-        enforce(measured, "Requested size is not included in this build");
+        enforce(measured, "No compiled size matches the requested range");
     }
 }

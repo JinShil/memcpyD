@@ -1,34 +1,80 @@
-/// Run from the repository root with dmd -run test-all.d [--dry-run] [--no-plot].
+/// Run from the repository root with dmd -run test-all.d [--range=FIRST:LAST].
 module test_all;
 
-import std.array : join, split;
+import benchmarks.sizes : SizeRange, benchmarkSizes, parseRange;
+import std.algorithm : canFind, filter;
+import std.array : array, join, split;
+import std.conv : to;
+import std.exception : enforce;
 import std.file : mkdirRecurse;
 import std.format : format;
 import std.getopt : defaultGetoptPrinter, getopt;
+import std.math : isFinite;
 import std.process : spawnProcess, wait;
 import std.stdio : File, stderr, stdin, stdout, writeln;
 
-private enum output = "benchmarks/local/";
 private enum drivers = ["memcpy", "memcpyd", "gcc", "dmd"];
+
+// Check the driver's averages even when plotting is disabled.
+private size_t[] readSizes(string path)
+{
+    auto data = File(path);
+    const header = data.readln().split;
+    enum methods = ["memcpy(GB/s)", "memcpyD(GB/s)", "assignGCC(GB/s)", "assignDMD(GB/s)"];
+    enforce(header.length == 2 && header[0] == "size(bytes)" && methods.canFind(header[1]),
+        "Invalid benchmark header in " ~ path);
+
+    size_t[] sizes;
+    foreach (line; data.byLineCopy)
+    {
+        const row = line.split;
+        enforce(row.length == 2, "Expected a size and throughput in " ~ path);
+        const bytes = row[0].to!size_t;
+        const rate = row[1].to!double;
+        enforce(bytes > 0 && (!sizes.length || bytes > sizes[$ - 1]),
+            "Expected one average per size in increasing order in " ~ path);
+        enforce(rate.isFinite && rate > 0, "Invalid throughput in " ~ path);
+        sizes ~= bytes;
+    }
+    enforce(sizes.length, "No measurements in " ~ path);
+    return sizes;
+}
 
 int main(string[] args)
 {
     try
     {
         bool dryRun, noPlot;
+        string range;
         auto options = getopt(args,
+            "range", "Run only compiled sizes from FIRST through LAST bytes (inclusive).", &range,
             "dry-run", "Print all commands without running them or writing files.", &dryRun,
-            "no-plot", "Skip the graph and run without Gnuplot.", &noPlot);
+            "no-plot", "Skip the interactive comparison chart.", &noPlot);
         if (options.helpWanted || args.length != 1)
         {
-            defaultGetoptPrinter("dmd -run test-all.d [--dry-run] [--no-plot]", options.options);
+            defaultGetoptPrinter("dmd -run test-all.d [--range=FIRST:LAST] [--dry-run] [--no-plot]", options.options);
             return options.helpWanted ? 0 : 1;
         }
+
+        const requested = range is null ? SizeRange.init : parseRange(range);
+        // Keep partial runs separate so a short sweep cannot erase a full one.
+        const output = "benchmarks/local/" ~ (range is null ? "" :
+            format("%s-%s/", requested.first, requested.last));
+        enum alignments = [1, 16, 32];
+        size_t[][size_t] plan;
+        foreach (alignment; alignments)
+        {
+            auto sizes = benchmarkSizes(alignment)
+                .filter!(n => requested.first <= n && n <= requested.last).array;
+            if (sizes.length) plan[alignment] = sizes;
+        }
+        enforce(plan.length, "No compiled size matches the requested range");
 
         File log;
         if (!dryRun)
         {
             mkdirRecurse(output);
+            mkdirRecurse(output ~ "offsets/");
             log = File(output ~ "commands.txt", "w");
         }
 
@@ -49,15 +95,19 @@ int main(string[] args)
                 throw new Exception(format("Command exited with status %s: %s", status, line));
         }
 
+        run(["dmd", "-unittest", "-main", "-run", "benchmarks/sizes.d"]);
         run(["dmd", "-mcpu=native", "-unittest", "-main", "-run", "memcpyd.d"]);
         run(["dmd", "-mcpu=native", "-unittest", "memcpyd.d", "-run", "test-memcpyd.d"]);
         run(["dmd", "-mcpu=native", "-unittest", "-run", "test-memcpy.d"]);
         run(["dmd", "-mcpu=native", "-unittest", "-run", "test-dmd.d"]);
+        if (!noPlot) run(["dmd", "-unittest", "-run", "plot.d"]);
 
         // Keep type alignment separate from the 16 pointer offset pairs.
         // The additional builds exercise the 16-byte and no-prefix AVX loops.
-        foreach (alignment; ["", "16", "32"])
+        foreach (a; alignments)
         {
+            if (a !in plan) continue;
+            const alignment = a == 1 ? "" : a.to!string;
             const dir = alignment.length ? output ~ "align" ~ alignment ~ "/" : output;
             if (!dryRun) mkdirRecurse(dir);
             foreach (driver; drivers)
@@ -76,39 +126,27 @@ int main(string[] args)
                 run(build);
             }
 
-            // Interleave the drivers, running only one benchmark at a time.
-            string[] expectedSizes;
-            foreach (round; ["1", "2", "3"])
-            {
-                foreach (driver; drivers)
-                {
-                    const file = dir ~ driver ~ "-" ~ round ~ ".txt";
-                    run([dir ~ "test-" ~ driver, "average"], file);
-                    if (dryRun) continue;
-
-                    // Catch any divergence between the D and C size lists.
-                    auto data = File(file);
-                    data.readln(); // header
-                    string[] sizes;
-                    foreach (row; data.byLineCopy)
-                        sizes ~= row.split[0];
-                    if (!expectedSizes.length) expectedSizes = sizes;
-                    if (!sizes.length || sizes != expectedSizes)
-                        throw new Exception("Unexpected benchmark sizes in " ~ file);
-                }
-            }
-
+            // Run each driver once. The byte-aligned pass also saves the
+            // individual offset measurements used to draw the chart.
             string[] results;
             foreach (driver; drivers)
             {
-                const base = dir ~ driver;
-                run(["dmd", "-run", "benchmarks/best.d", base ~ "-1.txt", base ~ "-2.txt", base ~ "-3.txt"],
-                    base ~ ".txt");
-                results ~= base ~ ".txt";
+                const file = dir ~ driver ~ ".txt";
+                auto command = [dir ~ "test-" ~ driver, "average"];
+                if (range !is null)
+                    command ~= "--range=" ~ range;
+                if (!alignment.length)
+                    command ~= "--offsets=" ~ dir ~ "offsets/" ~ driver ~ ".txt";
+                run(command, file);
+                results ~= file;
+                if (dryRun) continue;
+
+                enforce(readSizes(file) == plan[a], "Unexpected benchmark sizes in " ~ file);
             }
             // Only the byte-aligned sweep spans the full size range.
             if (!alignment.length && !noPlot)
-                run(["dmd", "-run", "plot.d", "--output=" ~ output ~ "comparison.png"] ~ results);
+                run(["dmd", "-run", "plot.d", "--offsets=" ~ output ~ "offsets",
+                     "--output=" ~ output ~ "comparison.html"] ~ results);
         }
         return 0;
     }

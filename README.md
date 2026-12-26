@@ -12,77 +12,146 @@ Although grossly incomplete, the current implementation of `memcpyD` is cohesive
 
 It is not a goal of this endeavor to implement a faster `memcpy` in D, but rather to implement a suitable substitute in D.  But, if we manage to squeeze some more performance out of the D implementation, that'd be great!
 
-## Using memcpyD
+## Compiler-generated copies
 
-Import the implementation with `import memcpyd : memcpyD;` and call `memcpyD(dst, src)` with distinct, non-overlapping objects of the same type. Struct copies include padding and support sizes that are not powers of two.
+The compiler or runtime can generate a call with just the destination and source. The two objects must have the same type and must not overlap. A struct copy includes padding.
 
-When the target CPU supports AVX on x86-64, `memcpyD` normally calls `copyAVX` for structs from **81 bytes** to just under 2 GiB. The helper uses unaligned 256-bit loads and stores (`vmovdqu`) and requires only AVX. Copies through 256 bytes are fully unrolled. Larger copies use a 128-byte loop. Structs of 2 GiB or more use `rep movsb` to avoid overflowing the signed 32-bit address offsets in the AVX code.
+```d
+import memcpyd : memcpyD;
 
-**Why 81 bytes?** In the benchmark loop, DMD 2.114.0 with `-O -inline` inlines the five 16-byte transfers for an 80-byte copy. Adding one byte requires a sixth transfer, and DMD emits a call to `copyUnaligned`. Once the copy already costs a call, `copyAVX` can do the same work in three 32-byte transfers at offsets 0, 32 and 49. The last transfer repeats 15 bytes and ends exactly at the object boundary. The cutoff depends on the compiler and workload.
+struct Packet { ubyte[4096] bytes; }
+Packet dst, src;
 
-At 64 and 96 bytes, DMD can inline two or three 32-byte transfers when both addresses are 32-byte aligned. The code checks both addresses at runtime to handle packed fields. If either address is misaligned, a 64-byte copy uses four inline 16-byte transfers and a 96-byte copy uses `copyAVX`.
-
-At 1 KiB and above, `T.alignof` selects how the AVX loop starts. Types aligned to 32 bytes or more skip the initial alignment step. For 16-byte alignment, the code copies the first 16 bytes and advances by either 0 or 16 bytes. For smaller alignments, it copies the first 32 bytes and advances to the next 32-byte boundary if needed. All three paths use `vmovdqu` so packed fields can start at any address.
-
-The AVX loop copies 128 bytes at a time, then copies the tail using the original source and destination addresses. This keeps the reads moving forward through cold memory. For a byte-aligned 4 KiB struct, the loop runs 31 times after the initial 32-byte copy. The last four transfers cover bytes 3968 through 4095 regardless of the alignment shift.
-
-For a partial AVX transfer, the compiler selects the smallest power of two that covers the remaining bytes. The transfer ends at the object boundary. For example, a 132-byte copy ends with a 4-byte move. A 137-byte copy ends with a 16-byte move that repeats 7 bytes.
-
-For 57–60 bytes, `memcpyD` copies 48 bytes in three 16-byte transfers, then uses an 8-byte move and a final 1-, 2- or 4-byte move.
+memcpyD(dst, src);
+```
 
 Plain, assignable structs without indirections or custom assignment can be copied from `@safe` code. Other structs require `@system` code. A byte copy bypasses copy constructors and assignment operators, so callers must manage the lifetime of any resources the struct owns.
 
-### Large copies with AVX-512
+### How the implementation selects a copy
 
-For structs from **24 MiB** to just under **2 GiB**, x86-64 DMD builds targeting AVX check [CPU and OS support for AVX-512F](https://cdrdv2-public.intel.com/671436/253665-sdm-vol-1.pdf#page=384) at runtime. Use the usual `-mcpu=native` build. If either check fails, the copy uses `copyAVX`. Smaller copies skip the check entirely.
+The compiler knows `T.sizeof` and `T.alignof`, but generally cannot tell when the program will read the copy. The x86-64 AVX build favors throughput when the program reuses the buffers or reads the destination soon after copying. A packed field can have weaker alignment than its type, so the code also checks the actual addresses before using aligned stores.
 
-`copyAVX512` uses DMD's [`db` directive](https://dlang.org/spec/iasm.html) to encode four unaligned 64-byte loads and four [non-temporal stores](https://intel.github.io/SDM/instruction/MOVNTDQ.html) per iteration. It uses `rep movsb` to reach a 64-byte destination boundary and to copy the final 0–255 bytes. An `sfence` orders the streaming stores before the caller's subsequent stores.
+| Struct size | Implementation |
+| --- | --- |
+| 1–80 B | Inline scalar and unaligned 16-byte transfers |
+| 81–256 B | Unrolled 32-byte AVX transfers |
+| 257–511 B | 256-byte AVX loop and a fixed tail |
+| 512 B to <16.125 MiB | Cached AVX loop with a type-dependent alignment step |
+| 16.125 to <17.5 MiB | Stream the first 2 MiB and cache the rest |
+| 17.5 to <18.5 MiB | Stream the first 4 MiB and cache the rest |
+| 18.5 to <21 MiB | Stream the first 8 MiB and cache the rest |
+| 21 to <30 MiB | Cache the whole destination and prefetch the source 2 KiB ahead |
+| 30 MiB and above | Streaming AVX stores |
 
-**Why 24 MiB?** On the Ryzen 9 7900X, streaming stores slowed repeated copies at 16 MiB, broke even near 18 MiB and consistently helped by 24 MiB. The best cutoff depends on cache size and how soon the destination is read again. In a separate test reusing the same buffers, throughput rose from **24.28 to 31.73 GB/s** at 24 MiB and **18.48 to 26.93 GB/s** at 64 MiB. These are means over six rounds and four offset pairs per size, using DMD 2.114.0 with `-O -inline -mcpu=native -betterC` before and after the change.
+**Aligned copies.** At multiples of 32 bytes from 64 through 320 bytes, two 32-byte-aligned addresses enable inline vector assignments. Misaligned copies use the general path in the table. DMD 2.114.0 with `-O -inline` can inline five unaligned 16-byte transfers. The next transfer at 81 bytes costs a call, so the helper uses three 32-byte transfers at offsets 0, 32 and 49.
+
+**Boundaries.** A partial transfer ends exactly at the object boundary. For example, a 59-byte copy uses 16-byte moves at offsets 0, 16, 32 and 43. The last move repeats five bytes. For a 132-byte copy the last move is four bytes wide. Neither case reads or writes past the object.
+
+**Cached loop.** From 512 bytes, the helper reserves up to 32 bytes at the front so it can align the destination. For 16-byte-aligned types it reserves 16 bytes. Types aligned to at least 32 bytes skip this step. The loop uses unaligned instructions throughout to handle packed fields. The fixed tail uses the original pointers, so the prefix adjustment cannot leave a gap.
+
+**Large copies.** A 16 MiB source and destination together occupy 32 MiB, the L3 capacity shared by the benchmark core and its neighbors on this Ryzen. Streaming some destination lines reduces pressure on that cache. For the rest of the copy, `prefetchnta` fetches the source 8 KiB ahead while ordinary stores keep the destination available for reuse. At 21 MiB the selection changes back to ordinary stores throughout the copy with a shorter prefetch distance. All prefetches stay within the source.
+
+**Streaming loop.** `rep movsb` copies the leading bytes up to a 64-byte destination boundary and the final 0–127 bytes. Each full batch uses four unaligned AVX loads and four non-temporal stores. An `sfence` orders these stores before later stores. The loop uses 64-bit counters and small displacements even at 2 GiB and above. It needs no AVX-512 instructions or runtime CPU probe.
+
+In a [matched comparison of AVX and AVX-512](benchmarks/tuning/README.md#avx-and-avx-512), both loops used the same traversal direction and prefetch policy. Across the 44 size and alignment combinations covered by the previous AVX-512 path in the main suite, AVX-512 was 0.61% slower at the median for cold copies and 0.08% slower for repeated copies on the Ryzen 9 7900X.
+
+On the Ryzen 9 7900X, forward streaming can stall when the destination lies just ahead of the source modulo 2 MiB. The helper walks whole batches backwards when `(dst - src) & 0x1fffff` is below 4096. The non-overlap requirement still applies. It prefetches 4 KiB in the direction of travel, except near multiples of 32 MiB of address separation. It stops prefetching before either address would leave the source.
+
+Without AVX, the x86-64 build uses scalar and available 16-byte transfers below 1 KiB and `rep movsb` from 1 KiB onward.
+
+### Choosing between cached and streaming stores
+
+The old 17 MiB jump came from switching the entire copy from cached to streaming stores. We ran both loops on both sides of that cutoff. With cold buffers, adding one byte left the cached loop at **23.16 GB/s** and changed the streaming loop from **27.44 to 27.43 GB/s**. Streaming was already faster for cold copies below 17 MiB.
+
+The [matched comparison](benchmarks/tuning/linux-ryzen-9-7900x-transition.csv) also tested the previous formula that varied the streaming portion from 16 to 20 MiB. Each rate below is in GB/s for byte-aligned types. We averaged the five-round medians over 16 offset pairs. These tests use shorter timing budgets than the four-driver cold benchmark.
+
+| Size | Workload | All cached | All streaming | Previous formula | `memcpyD` |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 17 MiB − 1 B | Cold | 23.16 | 27.44 | 25.82 | 25.59 |
+| 17 MiB − 1 B | Reuse | 31.88 | 31.84 | 44.05 | 46.14 |
+| 17 MiB | Cold | 23.16 | 27.43 | 25.79 | 25.52 |
+| 17 MiB | Reuse | 32.07 | 31.86 | 43.77 | 46.33 |
+| 17 MiB + 1 B | Cold | 23.25 | 27.52 | 25.91 | 25.56 |
+| 17 MiB + 1 B | Reuse | 32.12 | 31.86 | 44.12 | 46.53 |
+
+At 17 MiB, streaming the first 2 MiB and caching the rest gave up 7.0% of cold throughput compared with full streaming. The same choice gained 45.4% on repeated copies. With an immediate read of one byte per destination cache line, it gained 15.3% on cold buffers and 58.1% on reused buffers.
+
+Across 62 size and type alignment combinations from 16 MiB up to 30 MiB, the median change from the previous formula was **+13.2% with reuse** and **−6.4% for cold copies**. The [tuning notes](benchmarks/tuning/README.md#store-selection-around-17-mib) cover the other workloads and the tradeoff at 30 MiB. These measurements describe this Ryzen 9 7900X. Cache capacity, other activity on the processor and how soon the program reads the destination affect the best choice.
 
 ## Cold-memory results
 
-On the AMD Ryzen 9 7900X, DMD assignment led one byte below 24 MiB. At 24 MiB, `memcpyD` switched to AVX-512 streaming stores and reached **25.88 GB/s**. It led at all 16 byte-aligned sizes tested from 24 MiB through 2 GiB + 1 byte. Throughput stayed near **26 GB/s** when `memcpyD` switched to `rep movsb` at 2 GiB.
+On the Ryzen 9 7900X, `memcpyD` led the four drivers in **29 of 45** tested size and type alignment combinations from 16 to below 21 MiB, **17 of 43** from 21 to below 30 MiB and **all 29** at 30 MiB and above. DMD assignment led the remaining cases in those ranges. The separate streaming control used for tuning can beat all four on cold buffers.
 
-![Cold copy throughput for four native builds from 1 byte through 2 GiB + 1 byte. The memcpyD line jumps from 21.43 to 25.88 GB/s at 24 MiB.](images/linux-ryzen-9-7900x.png)
+For byte-aligned copies, the switch to full streaming at 30 MiB increased cold throughput from 24.83 GB/s one byte below the cutoff to 26.63 GB/s at the cutoff. The chart shows the measured bounds at every size.
 
-The graph shows the best of three runs for each size and implementation. Each run averages 16 source and destination offset pairs. Markers identify powers of two and 24 MiB. The table shows the individual boundaries that overlap on the logarithmic axis. All rates are in GB/s.
+**[Interactive throughput chart](images/linux-ryzen-9-7900x.html)** · [Raw offset measurements](benchmarks/offsets/)
 
-| Size | [Platform memcpy](benchmarks/linux-ryzen-9-7900x-memcpy.txt) | [memcpyD](benchmarks/linux-ryzen-9-7900x-memcpyd.txt) | [GCC assignment](benchmarks/linux-ryzen-9-7900x-gcc.txt) | [DMD assignment](benchmarks/linux-ryzen-9-7900x-dmd.txt) |
+Open the HTML file in a browser and hover over the graph to inspect a copy size. The table on the right shows each series' **lowest** and **highest** rates in GB/s. Beneath each rate, the pair gives the **(destination, source)** offsets in bytes. Tied rates list every matching pair. Click to keep a size selected.
+
+**Drag across the graph** in either direction to zoom in. The selection snaps to measured copy sizes and fills the chart width. The vertical axis adjusts to the visible series. Drag again to narrow the range, or choose exact endpoints with **From** and **To**. Use **Reset zoom** or press **Esc** to see all sizes again.
+
+The **14 – 20 MiB** and **20 – 32 MiB** presets cover the old and current streaming cutoffs. If viewing the repository on GitHub, download the HTML file first. The chart works offline.
+
+Each driver measures all **16 offset pairs** once per copy size and type alignment. The chart shades the range from the slowest to the fastest pair for byte-aligned types. The results table below reports the arithmetic mean of the same 16 rates in decimal GB/s. At 32 MiB − 256 B, for example, DMD assignment ranged from 0.74 GB/s at (0, 63) to 22.88 GB/s at (1, 32) and averaged 11.67 GB/s.
+
+To inspect sizes that occupy the same pixel on the full log scale, set **From** to **30 MiB − 1 B** and **To** to **30 MiB + 1 B**. The chart spreads those three measurements across the plot. Use the arrow keys on the graph to step through them.
+
+| Copy size | [memcpyD](benchmarks/linux-ryzen-9-7900x-memcpyd.txt) | [Platform memcpy](benchmarks/linux-ryzen-9-7900x-memcpy.txt) | [GCC assignment](benchmarks/linux-ryzen-9-7900x-gcc.txt) | [DMD assignment](benchmarks/linux-ryzen-9-7900x-dmd.txt) |
 | --- | ---: | ---: | ---: | ---: |
-| 64 B | 3.33 | 3.51 | 3.49 | 1.99 |
-| 1 KiB | 8.38 | 9.17 | 8.35 | 8.45 |
-| 2 KiB | 8.02 | 9.35 | 7.99 | 9.01 |
-| 4 KiB | 10.10 | 10.12 | 9.63 | 11.09 |
-| 8 KiB | 10.94 | 13.06 | 10.86 | 11.05 |
-| 16 KiB | 14.78 | 17.40 | 14.33 | 14.57 |
-| 32 KiB | 18.10 | 20.49 | 17.64 | 17.30 |
-| 256 KiB | 23.76 | 24.33 | 23.37 | 20.45 |
-| 16 MiB | 23.67 | 24.52 | 23.57 | 23.75 |
-| 24 MiB − 1 B | 20.26 | 21.43 | 20.74 | 23.93 |
-| 24 MiB | 20.48 | 25.88 | 20.40 | 23.83 |
-| 24 MiB + 1 B | 19.61 | 25.53 | 19.15 | 23.75 |
-| 64 MiB | 19.24 | 25.77 | 19.09 | 21.83 |
-| 2 GiB − 1 B | 19.58 | 26.08 | 18.46 | 20.73 |
-| 2 GiB | 19.66 | 25.98 | 18.62 | 20.63 |
-| 2 GiB + 1 B | 19.67 | 25.98 | 18.87 | 20.61 |
+| 64 B | 3.49 | 3.24 | 3.52 | 1.97 |
+| 128 B | 4.66 | 4.60 | 4.78 | 3.68 |
+| 512 B | 8.21 | 8.02 | 8.31 | 7.35 |
+| 1 KiB | 9.05 | 8.27 | 7.98 | 8.31 |
+| 2 KiB | 9.33 | 7.87 | 7.87 | 8.86 |
+| 4 KiB | 11.44 | 9.04 | 9.19 | 11.03 |
+| 8 KiB | 11.02 | 9.06 | 9.26 | 10.76 |
+| 64 KiB | 21.73 | 19.71 | 19.57 | 18.56 |
+| 256 KiB | 23.89 | 22.26 | 22.21 | 19.86 |
+| 4 MiB | 24.27 | 23.32 | 23.84 | 23.69 |
+| 15 MiB | 23.58 | 22.66 | 23.50 | 23.68 |
+| 16 MiB | 24.88 | 24.68 | 24.69 | 24.24 |
+| 16.5 MiB | 24.99 | 24.04 | 23.79 | 23.83 |
+| 17 MiB − 1 B | 25.21 | 23.50 | 23.96 | 23.98 |
+| 17 MiB | 24.98 | 23.73 | 24.04 | 23.92 |
+| 18 MiB | 25.19 | 22.94 | 22.69 | 24.28 |
+| 19 MiB | 25.94 | 22.45 | 22.67 | 24.14 |
+| 20 MiB | 26.05 | 22.14 | 22.42 | 24.30 |
+| 21 MiB | 24.49 | 21.81 | 21.51 | 24.15 |
+| 24 MiB | 24.80 | 21.04 | 21.05 | 24.30 |
+| 28 MiB | 24.57 | 19.51 | 19.66 | 24.16 |
+| 29 MiB | 23.78 | 19.49 | 19.34 | 24.22 |
+| 30 MiB − 1 B | 24.83 | 19.23 | 19.77 | 24.34 |
+| 30 MiB | 26.63 | 19.59 | 19.49 | 24.23 |
+| 31 MiB | 26.26 | 19.58 | 19.28 | 24.15 |
+| 32 MiB − 256 B | 26.63 | 4.71 | 4.74 | 11.67 |
+| 32 MiB | 25.59 | 18.85 | 18.81 | 22.99 |
+| 64 MiB | 25.76 | 18.97 | 19.36 | 21.31 |
+| 2 GiB − 1 B | 25.09 | 18.58 | 18.64 | 19.43 |
+| 2 GiB | 24.97 | 18.58 | 18.73 | 19.82 |
+| 2 GiB + 1 B | 25.01 | 18.64 | 18.85 | 19.71 |
 
-The column headings link to the complete byte-aligned results, including all three runs. The [16-byte](benchmarks/align16/) and [32-byte](benchmarks/align32/) type alignment results are separate. Each alignment uses offsets that respect its declared type.
+Column headings link to the per-size averages for byte-aligned types. The [16-byte](benchmarks/align16/) and [32-byte](benchmarks/align32/) type alignment results use offsets that preserve the declared alignment.
 
-The 36 runs took place sequentially on logical CPU 8 on December 20, 2026, under Debian GNU/Linux (forky/sid) with glibc 2.43. GCC 16.2.0 used `-O3 -march=native`. DMD 2.114.0 used `-O -inline -mcpu=native` for all three D drivers. The byte-aligned GCC runs were repeated after matching the C buffer layout to the D drivers. Only the matched results appear here.
+All four drivers ran sequentially on logical CPU 8 under Debian GNU/Linux (forky/sid) with glibc 2.44. DMD 2.114.0 used `-O -inline -mcpu=native` and GCC 16.2.0 used `-std=c11 -O3 -march=native`.
+
+The recorded results use the first measured pass for every case. Measurements from 15.5 through 31 MiB come from December 26, 2026. The remaining sizes use the December 25 measurements, where the copy implementation was unchanged.
 
 ## How to run
 
-From the repository root, run the [test runner](test-all.d) with DMD. Use `--dry-run` to see every compiler option and command without starting the tests.
+From the repository root, use the [test runner](test-all.d) with `--range=FIRST:LAST` to select an **inclusive range in bytes**. These commands preview and then run every size from 1 B through 1 KiB.
 
 ```sh
-dmd -run test-all.d --dry-run
-dmd -run test-all.d
+dmd -run test-all.d --range=1:1024 --dry-run
+dmd -run test-all.d --range=1:1024
 ```
 
-The runner prints each command before executing it and saves the commands in `benchmarks/local/commands.txt`. It runs the D unit tests, builds all four native drivers and runs them one at a time for three rounds per type alignment. It checks that every driver measured the same sizes within each alignment. Allow about **2½ hours** on a Ryzen 9 7900X and **6 GiB of available RAM** for the source, destination and reference data.
+This range covers 1,024 byte-aligned sizes, 64 multiples of 16 and 32 multiples of 32 for the aligned builds. Across four drivers and 16 offset pairs, that gives **71,680 measurements**. Each range has its own output directory, such as `benchmarks/local/1-1024/`. Repeating the same range replaces its files.
 
-Each run replaces the local output files in `benchmarks/local/`. This directory contains the executables, individual runs, best-of-three results and `comparison.png` for byte-aligned structs. The `align16/` and `align32/` subdirectories keep the extra type alignment results separate. The recorded results linked above stay unchanged. The full suite requires DMD, GCC and Gnuplot. Use `dmd -run test-all.d --no-plot` to run without Gnuplot.
+Above 1 KiB, a range selects the [compiled sample sizes](benchmarks/sizes.d) within its bounds. The runner skips type alignments with no matching sizes. Omitting `--range` runs the full suite of 1,293 size and alignment combinations (82,752 measurements) and writes to `benchmarks/local/`. The largest case uses just over **6 GiB of RAM** for the source, destination and reference data.
+
+The runner requires DMD and GCC. It runs the D unit tests, builds the four native drivers and runs each driver **once per type alignment**, one at a time. It prints each command and saves it in `commands.txt`. It checks every driver's output against the selected sizes for that alignment.
+
+The output directory contains the executables, one two-column file per driver (size in bytes and mean GB/s) and the interactive `comparison.html` for byte-aligned structs. The same pass saves the 16 individual rates for each byte-aligned size in `offsets/`. The `align16/` and `align32/` subdirectories hold the per-size averages for the other type alignments. The runner leaves the recorded results linked above unchanged. Use `--no-plot` to skip the chart.
 
 ### Individual benchmarks
 
@@ -106,26 +175,44 @@ gcc -std=c11 -O3 -march=native -o test-gcc test-gcc.c
 dmd -O -inline -mcpu=native -of=test-dmd test-dmd.d
 ```
 
-Each byte-aligned run covers **193 sizes**. It measures every size from 1 to 128 bytes, every larger power of two through 2 GiB, and additional sizes around the implementation boundaries. These include the start of the AVX loop above 256 bytes, the alignment step at 1 KiB, streaming stores at 24 MiB and the switch to `rep movsb` at 2 GiB. The D drivers split the two largest structs into two fields to stay within DMD's limit of `int.max` bytes per static array.
+The four byte-aligned drivers cover **1,106 sizes** each. They measure every size from 1 to 1,024 bytes, every larger power of two through 2 GiB, and additional sizes around implementation boundaries. These include the changes in store and prefetch strategy from 16.125 to 30 MiB. Samples around the previous 17, 20 and 24 MiB cutoffs remain for comparison. The D drivers split the two largest structs into two fields to stay within DMD's limit of `int.max` bytes per static array.
 
-Use `average` to combine all 16 pairs of source and destination offsets of 0, 1, 32 and 63 bytes from a 64-byte boundary. Omit it to print a row per offset pair. To time one of the compiled sizes, give its byte count after `average`. For example, these commands check the three paths on an AVX-512 machine.
+Use `average` to combine all 16 pairs of source and destination offsets of 0, 1, 32 and 63 bytes from a 64-byte boundary. Omit it to print a row per offset pair. All four drivers accept `--range=FIRST:LAST` in either mode. To time one compiled size, give its byte count after `average`.
 
 ```sh
-./test-memcpyd average 25165823    # 24 MiB minus one byte
-./test-memcpyd average 25165824    # 24 MiB
+./test-memcpyd average --range=1:1024
+./test-gcc --range=255:257
+./test-memcpyd average 8192
+./test-memcpyd average 17825791    # 17 MiB minus one byte
+./test-memcpyd average 17825792    # 17 MiB
 ./test-memcpyd average 2147483648  # 2 GiB
 ```
 
-For a single run, use `./test-memcpy average > memcpy.txt` and `rdmd plot.d memcpy.txt`. The plot reads each series name from its header. Omit `--output` for an interactive graph.
+### Plotting results
 
-To reproduce the graph above from the recorded results, run the following command.
+[plot.d](plot.d) uses the D standard library to generate a standalone HTML file with the data, styles and JavaScript embedded. Series names come from the benchmark headers. The default output is `comparison.html`. Use `--output=-` for standard output.
+
+To regenerate the interactive plot from the recorded measurements, run the following command.
 
 ```sh
 base=benchmarks/linux-ryzen-9-7900x
-rdmd plot.d --title="Cold-memory copy throughput   ·   AMD Ryzen 9 7900X   ·   Native builds" \
-    --output=images/linux-ryzen-9-7900x.png \
+dmd -run plot.d --title="Cold-memory copy throughput   ·   AMD Ryzen 9 7900X   ·   Native builds" \
+    --offsets=benchmarks/offsets --output=images/linux-ryzen-9-7900x.html \
     "$base-memcpy.txt" "$base-memcpyd.txt" "$base-gcc.txt" "$base-dmd.txt"
 ```
+
+The `--offsets` directory must contain one matching file per series with the same filename, sizes and 16 rows per size. Omit this option to plot the per-size averages as lines.
+
+For a single driver, omit `average` to preserve the offset measurements. The plot groups rows of the same size and draws the minimum and maximum. A single measurement at a size gives identical bounds.
+
+The HTML table identifies pairs for complete groups of 16 rows. Keep the driver’s row order. Each destination offset is fixed while the source cycles through all four offsets. The default offsets are 0, 1, 32 and 63 bytes. When plotting raw data from a `BenchmarkAlign16` or `BenchmarkAlign32` build, pass `--alignment=16` or `--alignment=32` to `plot.d` to use that build’s offsets.
+
+```sh
+./test-memcpy > memcpy.txt
+dmd -run plot.d memcpy.txt
+```
+
+To save both the per-size averages and the underlying offset measurements in one pass, use `./test-memcpy average --offsets=pairs.txt > averages.txt`. All four drivers accept this option.
 
 ### How the benchmark keeps memory cold
 
@@ -141,15 +228,17 @@ The 200 ms budget per implementation and offset pair includes cache preparation.
 
 ### Type alignment
 
-The runner also measures structs declared with 16-byte and 32-byte alignment. A byte-aligned type at a 32-byte address still compiles with `T.alignof == 1`, so pointer offsets alone cannot exercise every AVX loop prefix. The two extra builds measure 16 and 15 sizes respectively, including the nearest valid sizes below and above 1 KiB and 24 MiB. Offsets are 0, 1, 2 and 3 times the declared alignment.
+The runner also measures structs declared with 16-byte and 32-byte alignment. A byte-aligned type at a 32-byte address still compiles with `T.alignof == 1`, so pointer offsets alone cannot exercise every AVX loop prefix. The two extra builds measure 110 and 77 sizes respectively. They include every multiple of the declared alignment through 1 KiB and the nearest valid sizes below and above 2 KiB, 16 MiB, 17 MiB, 20 MiB, 24 MiB, 28 MiB and 30 MiB. Offsets are 0, 1, 2 and 3 times the declared alignment.
 
 For individual builds, add `-version=BenchmarkAlign16` or `-version=BenchmarkAlign32` to the DMD command and `-DBenchmarkAlign16` or `-DBenchmarkAlign32` to GCC.
 
 ### Unit tests
 
 ```sh
+dmd -unittest -main -run benchmarks/sizes.d
 dmd -mcpu=native -unittest -main -run memcpyd.d
 dmd -mcpu=native -unittest memcpyd.d -run test-memcpyd.d
 dmd -mcpu=native -unittest -run test-memcpy.d
 dmd -mcpu=native -unittest -run test-dmd.d
+dmd -unittest -run plot.d
 ```
